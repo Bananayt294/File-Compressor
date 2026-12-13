@@ -2,19 +2,20 @@
 
 A Windows file compression and decompression utility written in C++20 using Huffman coding. It handles individual files and integrates directly into Windows File Explorer via right-click context menus.
 
-> **Work in Progress:** Folder compression and extraction are still being built. Right now, running `compressor.exe compress "<directory>"` just lists the folder's contents without packing them. Single-file compression and extraction work as expected.
+Folder compression and extraction are supported alongside single-file archives. Folder archives use the same `.huff` extension; the extractor detects the archive type automatically.
 
 ---
 
 ## Quick Usage
 
 * **Compress a file:** Right-click any supported file in File Explorer and select **Compress with Huffman Compressor**. This drops a `.huff` archive right next to the original file (overwriting any existing `.huff` file of the same name).
+* **Compress a folder:** Right-click a folder and select **Compress with Huffman Compressor**, or run `compressor.exe compress "<directory>"`. This creates `<folder>.huff` alongside the folder. Files and empty subfolders are preserved; each file is compressed independently, including empty and single-byte-value files.
 * **Extract an archive:** Right-click a `.huff` file and choose **Extract with Huffman Compressor**, or just double-click it. The original file is restored in the same folder. If a file with that name is already there, a Windows **Save As** dialog pops up so you can pick a new spot.
+* **Extract a folder archive:** Use the same **Extract with Huffman Compressor** command. The directory tree is restored beside the archive under the archive's base name. Extraction stops rather than overwriting if that folder already exists.
 
 ### Current Limitations
-* **Minimum entropy:** Input files must contain at least two distinct byte values. Empty files or files made up of a single repeated byte aren't supported yet.
-* **File size:** Uses 32-bit signed counters, meaning files close to or larger than 2 GiB won't work.
-* **Expansion:** Depending on the input, storing the Huffman tree metadata can occasionally make the `.huff` file slightly larger than the original.
+* **Single-file format:** Individual-file archives require at least two distinct byte values and use 32-bit signed counters, so empty or single-value files and files close to or larger than 2 GiB are unsupported. Folder archives do not have these restrictions.
+* **Expansion:** Depending on the input, storing Huffman metadata can occasionally make a `.huff` archive slightly larger than its source.
 
 ---
 
@@ -23,6 +24,7 @@ A Windows file compression and decompression utility written in C++20 using Huff
 ### Core Engine
 * **Lossless Compression:** Builds a custom Min Heap to construct the Huffman tree, generates variable-length binary codes from byte frequencies, and packs bits into bytes before writing to disk.
 * **Metadata & Restoration:** Embeds the original file size, unique byte count, and tree structure inside the `.huff` file, validating headers before decoding the bitstream back into the original file.
+* **Folder Archives:** Stores relative paths and directory entries in a versioned container, Huffman-compresses each file independently, and safely restores nested folders without allowing archived paths to escape the extraction directory.
 * **Overwrite Protection:** Uses Windows APIs (`GetSaveFileNameW()`) to prompt on name collisions during extraction, backed by exclusive file creation flags (`_O_EXCL`) at the CRT level to prevent race-condition overwrites.
 
 ### Windows Integration & Installer
@@ -72,3 +74,10 @@ Packaged with **Inno Setup** (`HuffmannCompressor.iss`), the installer runs with
 
 # Extract
 & "$env:LOCALAPPDATA\Programs\Huffman Compressor\compressor.exe" extract "C:\path\to\file.txt.huff"
+
+# Compress a folder
+& "$env:LOCALAPPDATA\Programs\Huffman Compressor\compressor.exe" compress "C:\path\to\folder"
+
+# Extract a folder archive
+& "$env:LOCALAPPDATA\Programs\Huffman Compressor\compressor.exe" extract "C:\path\to\folder.huff"
+```

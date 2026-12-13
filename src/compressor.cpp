@@ -1,7 +1,19 @@
 #include "compressor.hpp"
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <queue>
+#include <set>
+#include <cctype>
 
 code* front = nullptr;
 code* rear = nullptr;
+
+namespace {
+bool isFolderArchive(const std::string& archivePath);
+int extractDirectoryArchive(const std::string& archiveFilePath);
+}
 
 namespace ArchiveIO {
 
@@ -689,6 +701,9 @@ int extractFileFromPath(const std::string& archivepath) {
         std::cerr << "Invalid archive extension. Expected .huff" << std::endl;
         return 1;
     }
+    if (isFolderArchive(archivepath))
+        return extractDirectoryArchive(archivepath);
+
     int fd1 = _open(archivepath.c_str(), O_RDONLY | O_BINARY);
     if (fd1 == -1) {
         perror("failed to open compressed archive");
@@ -882,6 +897,712 @@ std::optional<std::vector<ArchiveEntry>> collectDirectoryEntries(const std::file
     return entries;
 }
 
+namespace {
+
+struct FolderHuffmanNode {
+    uint64_t frequency;
+    int symbol;
+    int minimumSymbol;
+    FolderHuffmanNode* left;
+    FolderHuffmanNode* right;
+};
+
+struct FolderHuffmanNodeOrder {
+    bool operator()(const FolderHuffmanNode* left, const FolderHuffmanNode* right) const
+    {
+        if (left->frequency != right->frequency)
+            return left->frequency > right->frequency;
+        return left->minimumSymbol > right->minimumSymbol;
+    }
+};
+
+using FolderHuffmanCodes = std::array<std::vector<unsigned char>, MAX>;
+
+bool writeUInt16(std::ostream& output, uint16_t value)
+{
+    for (unsigned int shift = 0; shift < 16; shift += 8)
+        output.put(static_cast<char>((value >> shift) & 0xFF));
+    return static_cast<bool>(output);
+}
+
+bool writeUInt32(std::ostream& output, uint32_t value)
+{
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+        output.put(static_cast<char>((value >> shift) & 0xFF));
+    return static_cast<bool>(output);
+}
+
+bool writeUInt64(std::ostream& output, uint64_t value)
+{
+    for (unsigned int shift = 0; shift < 64; shift += 8)
+        output.put(static_cast<char>((value >> shift) & 0xFF));
+    return static_cast<bool>(output);
+}
+
+bool readUInt16(std::istream& input, uint16_t& value)
+{
+    value = 0;
+    for (unsigned int shift = 0; shift < 16; shift += 8) {
+        const int byte = input.get();
+        if (byte == std::char_traits<char>::eof())
+            return false;
+        value |= static_cast<uint16_t>(static_cast<unsigned char>(byte)) << shift;
+    }
+    return true;
+}
+
+bool readUInt32(std::istream& input, uint32_t& value)
+{
+    value = 0;
+    for (unsigned int shift = 0; shift < 32; shift += 8) {
+        const int byte = input.get();
+        if (byte == std::char_traits<char>::eof())
+            return false;
+        value |= static_cast<uint32_t>(static_cast<unsigned char>(byte)) << shift;
+    }
+    return true;
+}
+
+bool readUInt64(std::istream& input, uint64_t& value)
+{
+    value = 0;
+    for (unsigned int shift = 0; shift < 64; shift += 8) {
+        const int byte = input.get();
+        if (byte == std::char_traits<char>::eof())
+            return false;
+        value |= static_cast<uint64_t>(static_cast<unsigned char>(byte)) << shift;
+    }
+    return true;
+}
+
+FolderHuffmanNode* buildFolderHuffmanTree(
+    const std::array<uint64_t, MAX>& frequencies,
+    std::vector<std::unique_ptr<FolderHuffmanNode>>& nodes)
+{
+    std::priority_queue<
+        FolderHuffmanNode*,
+        std::vector<FolderHuffmanNode*>,
+        FolderHuffmanNodeOrder> pending;
+
+    for (int symbol = 0; symbol < MAX; ++symbol) {
+        if (frequencies[symbol] == 0)
+            continue;
+        nodes.push_back(std::make_unique<FolderHuffmanNode>(
+            FolderHuffmanNode{frequencies[symbol], symbol, symbol, nullptr, nullptr}));
+        pending.push(nodes.back().get());
+    }
+
+    while (pending.size() > 1) {
+        FolderHuffmanNode* left = pending.top();
+        pending.pop();
+        FolderHuffmanNode* right = pending.top();
+        pending.pop();
+        nodes.push_back(std::make_unique<FolderHuffmanNode>(FolderHuffmanNode{
+            left->frequency + right->frequency,
+            -1,
+            std::min(left->minimumSymbol, right->minimumSymbol),
+            left,
+            right
+        }));
+        pending.push(nodes.back().get());
+    }
+
+    return pending.empty() ? nullptr : pending.top();
+}
+
+void buildFolderHuffmanCodes(
+    FolderHuffmanNode* node,
+    std::vector<unsigned char>& path,
+    FolderHuffmanCodes& codes)
+{
+    if (node->symbol >= 0) {
+        codes[node->symbol] = path;
+        if (codes[node->symbol].empty())
+            codes[node->symbol].push_back(0);
+        return;
+    }
+
+    path.push_back(0);
+    buildFolderHuffmanCodes(node->left, path, codes);
+    path.back() = 1;
+    buildFolderHuffmanCodes(node->right, path, codes);
+    path.pop_back();
+}
+
+class FolderBitWriter {
+public:
+    explicit FolderBitWriter(std::ostream& output)
+        : output_(output)
+    {
+    }
+
+    bool write(const std::vector<unsigned char>& code)
+    {
+        for (unsigned char bit : code) {
+            byte_ = static_cast<unsigned char>((byte_ << 1) | bit);
+            ++usedBits_;
+            if (usedBits_ == 8) {
+                output_.put(static_cast<char>(byte_));
+                if (!output_)
+                    return false;
+                byte_ = 0;
+                usedBits_ = 0;
+            }
+        }
+        return true;
+    }
+
+    bool finish()
+    {
+        if (usedBits_ != 0) {
+            byte_ = static_cast<unsigned char>(byte_ << (8 - usedBits_));
+            output_.put(static_cast<char>(byte_));
+        }
+        return static_cast<bool>(output_);
+    }
+
+private:
+    std::ostream& output_;
+    unsigned char byte_ = 0;
+    unsigned int usedBits_ = 0;
+};
+
+bool countFileBytes(
+    const std::filesystem::path& path,
+    std::array<uint64_t, MAX>& frequencies,
+    uint64_t& originalSize)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return false;
+
+    char byte;
+    while (input.get(byte)) {
+        const unsigned char symbol = static_cast<unsigned char>(byte);
+        if (frequencies[symbol] == std::numeric_limits<uint64_t>::max() ||
+            originalSize == std::numeric_limits<uint64_t>::max())
+            return false;
+        ++frequencies[symbol];
+        ++originalSize;
+    }
+    return input.eof();
+}
+
+bool writeFolderFile(
+    std::ostream& archive,
+    const std::filesystem::path& filePath,
+    std::string& errorMessage)
+{
+    std::array<uint64_t, MAX> frequencies{};
+    uint64_t originalSize = 0;
+    if (!countFileBytes(filePath, frequencies, originalSize)) {
+        errorMessage = "Failed to read file: " + filePath.string();
+        return false;
+    }
+
+    std::vector<std::unique_ptr<FolderHuffmanNode>> nodes;
+    FolderHuffmanNode* root = buildFolderHuffmanTree(frequencies, nodes);
+    FolderHuffmanCodes codes;
+    if (root != nullptr) {
+        std::vector<unsigned char> path;
+        buildFolderHuffmanCodes(root, path, codes);
+    }
+
+    uint16_t uniqueCount = 0;
+    uint64_t bitCount = 0;
+    for (int symbol = 0; symbol < MAX; ++symbol) {
+        if (frequencies[symbol] == 0)
+            continue;
+        ++uniqueCount;
+        const uint64_t codeLength = static_cast<uint64_t>(codes[symbol].size());
+        if (frequencies[symbol] >
+            (std::numeric_limits<uint64_t>::max() - bitCount) / codeLength) {
+            errorMessage = "File is too large to encode: " + filePath.string();
+            return false;
+        }
+        bitCount += frequencies[symbol] * codeLength;
+    }
+
+    if (!writeUInt64(archive, originalSize) ||
+        !writeUInt16(archive, uniqueCount)) {
+        errorMessage = "Failed to write directory archive.";
+        return false;
+    }
+    for (int symbol = 0; symbol < MAX; ++symbol) {
+        if (frequencies[symbol] == 0)
+            continue;
+        archive.put(static_cast<char>(symbol));
+        if (!writeUInt64(archive, frequencies[symbol])) {
+            errorMessage = "Failed to write directory archive.";
+            return false;
+        }
+    }
+    if (!writeUInt64(archive, bitCount)) {
+        errorMessage = "Failed to write directory archive.";
+        return false;
+    }
+
+    std::ifstream input(filePath, std::ios::binary);
+    if (!input) {
+        errorMessage = "Failed to reopen file: " + filePath.string();
+        return false;
+    }
+    FolderBitWriter bitWriter(archive);
+    std::array<uint64_t, MAX> encodedFrequencies{};
+    char byte;
+    while (input.get(byte)) {
+        const unsigned char symbol = static_cast<unsigned char>(byte);
+        if (encodedFrequencies[symbol] == std::numeric_limits<uint64_t>::max()) {
+            errorMessage = "File changed while being compressed: " + filePath.string();
+            return false;
+        }
+        ++encodedFrequencies[symbol];
+        if (codes[symbol].empty()) {
+            errorMessage = "File changed while being compressed: " + filePath.string();
+            return false;
+        }
+        if (!bitWriter.write(codes[symbol])) {
+            errorMessage = "Failed to write compressed file data.";
+            return false;
+        }
+    }
+    if (!input.eof() || encodedFrequencies != frequencies || !bitWriter.finish()) {
+        errorMessage = "Failed to read or write file data: " + filePath.string();
+        return false;
+    }
+    return true;
+}
+
+std::string toUtf8String(const std::filesystem::path& path)
+{
+    const auto utf8Path = path.generic_u8string();
+    std::string result;
+    result.reserve(utf8Path.size());
+    for (auto character : utf8Path)
+        result.push_back(static_cast<char>(character));
+    return result;
+}
+
+std::filesystem::path pathFromUtf8(const std::string& value)
+{
+#if defined(__cpp_char8_t)
+    std::basic_string<char8_t> utf8Path;
+    utf8Path.reserve(value.size());
+    for (unsigned char character : value)
+        utf8Path.push_back(static_cast<char8_t>(character));
+    return std::filesystem::path(utf8Path);
+#else
+    return std::filesystem::u8path(value);
+#endif
+}
+
+bool isSafeArchivePath(const std::string& storedPath, std::filesystem::path& relativePath)
+{
+    namespace fs = std::filesystem;
+    if (storedPath.empty() ||
+        storedPath.front() == '/' ||
+        storedPath.front() == '\\' ||
+        storedPath.find('\0') != std::string::npos ||
+        storedPath.find(':') != std::string::npos)
+        return false;
+
+    relativePath = pathFromUtf8(storedPath);
+    if (relativePath.empty() || relativePath.is_absolute() ||
+        relativePath.has_root_name() || relativePath.has_root_directory())
+        return false;
+
+    for (const auto& component : relativePath) {
+        if (component.empty() || component == "." || component == "..")
+            return false;
+        const std::string name = toUtf8String(component);
+        if (name.back() == '.' || name.back() == ' ')
+            return false;
+        std::string deviceName = name.substr(0, name.find('.'));
+        std::transform(deviceName.begin(), deviceName.end(), deviceName.begin(),
+                       [](unsigned char character) {
+                           return static_cast<char>(std::tolower(character));
+                       });
+        if (deviceName == "con" || deviceName == "prn" ||
+            deviceName == "aux" || deviceName == "nul" ||
+            (deviceName.size() == 4 &&
+             (deviceName.compare(0, 3, "com") == 0 ||
+              deviceName.compare(0, 3, "lpt") == 0) &&
+             deviceName[3] >= '1' && deviceName[3] <= '9'))
+            return false;
+    }
+    return true;
+}
+
+struct FolderExtractionCleanup {
+    std::filesystem::path path;
+    bool keep = false;
+
+    ~FolderExtractionCleanup()
+    {
+        if (keep)
+            return;
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+        if (error)
+            std::cerr << "Failed to remove incomplete extraction: "
+                      << error.message() << std::endl;
+    }
+};
+
+bool extractFolderFile(
+    std::istream& archive,
+    std::ostream& output,
+    uint64_t originalSize,
+    uint16_t uniqueCount)
+{
+    if (uniqueCount > MAX)
+        return false;
+
+    std::array<uint64_t, MAX> frequencies{};
+    uint64_t frequencyTotal = 0;
+    for (uint16_t i = 0; i < uniqueCount; ++i) {
+        const int symbolByte = archive.get();
+        uint64_t frequency = 0;
+        if (symbolByte == std::char_traits<char>::eof() ||
+            !readUInt64(archive, frequency) ||
+            frequency == 0)
+            return false;
+        const unsigned char symbol = static_cast<unsigned char>(symbolByte);
+        if (frequencies[symbol] != 0 ||
+            frequency > std::numeric_limits<uint64_t>::max() - frequencyTotal)
+            return false;
+        frequencies[symbol] = frequency;
+        frequencyTotal += frequency;
+    }
+
+    uint64_t bitCount = 0;
+    if (!readUInt64(archive, bitCount) ||
+        frequencyTotal != originalSize ||
+        ((originalSize == 0) != (uniqueCount == 0)))
+        return false;
+
+    std::vector<std::unique_ptr<FolderHuffmanNode>> nodes;
+    FolderHuffmanNode* root = buildFolderHuffmanTree(frequencies, nodes);
+    FolderHuffmanCodes codes;
+    if (root != nullptr) {
+        std::vector<unsigned char> path;
+        buildFolderHuffmanCodes(root, path, codes);
+    }
+
+    uint64_t expectedBits = 0;
+    for (int symbol = 0; symbol < MAX; ++symbol) {
+        if (frequencies[symbol] == 0)
+            continue;
+        const uint64_t codeLength = static_cast<uint64_t>(codes[symbol].size());
+        if (frequencies[symbol] >
+            (std::numeric_limits<uint64_t>::max() - expectedBits) / codeLength)
+            return false;
+        expectedBits += frequencies[symbol] * codeLength;
+    }
+    if (bitCount != expectedBits)
+        return false;
+
+    std::vector<char> outputBuffer;
+    outputBuffer.reserve(65536);
+
+    if (originalSize == 0)
+        return static_cast<bool>(output);
+
+    if (root->symbol >= 0) {
+        if (bitCount != originalSize)
+            return false;
+        uint64_t bitsRemaining = bitCount;
+        while (bitsRemaining > 0) {
+            const int packedByte = archive.get();
+            if (packedByte == std::char_traits<char>::eof())
+                return false;
+            const unsigned int validBits = static_cast<unsigned int>(
+                std::min<uint64_t>(bitsRemaining, 8));
+            const unsigned int paddingBits = 8 - validBits;
+            const unsigned char value = static_cast<unsigned char>(packedByte);
+            if ((value >> paddingBits) != 0)
+                return false;
+            bitsRemaining -= validBits;
+        }
+
+        outputBuffer.assign(65536, static_cast<char>(root->symbol));
+        uint64_t bytesRemaining = originalSize;
+        while (bytesRemaining > 0) {
+            const size_t count = static_cast<size_t>(
+                std::min<uint64_t>(bytesRemaining, outputBuffer.size()));
+            output.write(outputBuffer.data(), static_cast<std::streamsize>(count));
+            if (!output)
+                return false;
+            bytesRemaining -= count;
+        }
+        return true;
+    }
+
+    std::array<uint64_t, MAX> decodedFrequencies{};
+    FolderHuffmanNode* current = root;
+    uint64_t decodedSize = 0;
+    unsigned char packedByte = 0;
+    for (uint64_t bitIndex = 0; bitIndex < bitCount; ++bitIndex) {
+        if ((bitIndex & 7) == 0) {
+            const int nextByte = archive.get();
+            if (nextByte == std::char_traits<char>::eof())
+                return false;
+            packedByte = static_cast<unsigned char>(nextByte);
+        }
+
+        const unsigned int shift = 7 - static_cast<unsigned int>(bitIndex & 7);
+        const bool bit = ((packedByte >> shift) & 1) != 0;
+        current = bit ? current->right : current->left;
+        if (current == nullptr)
+            return false;
+
+        if (current->symbol >= 0) {
+            const int symbol = current->symbol;
+            if (decodedFrequencies[symbol] == frequencies[symbol] ||
+                decodedSize == originalSize)
+                return false;
+            ++decodedFrequencies[symbol];
+            ++decodedSize;
+            outputBuffer.push_back(static_cast<char>(symbol));
+            current = root;
+            if (outputBuffer.size() == outputBuffer.capacity()) {
+                output.write(outputBuffer.data(),
+                             static_cast<std::streamsize>(outputBuffer.size()));
+                if (!output)
+                    return false;
+                outputBuffer.clear();
+            }
+        }
+    }
+
+    if (decodedSize != originalSize || current != root ||
+        decodedFrequencies != frequencies)
+        return false;
+    if (!outputBuffer.empty())
+        output.write(outputBuffer.data(),
+                     static_cast<std::streamsize>(outputBuffer.size()));
+    return static_cast<bool>(output);
+}
+
+int compressDirectoryFromPath(
+    const std::filesystem::path& folderPath,
+    const std::vector<ArchiveEntry>& entries)
+{
+    namespace fs = std::filesystem;
+    if (entries.size() > MAX_ARCHIVE_ENTRIES) {
+        std::cerr << "Directory contains too many entries to archive." << std::endl;
+        return 1;
+    }
+
+    std::error_code error;
+    const fs::path root = fs::absolute(folderPath, error).lexically_normal();
+    if (error) {
+        std::cerr << "Failed to resolve directory path: " << error.message() << std::endl;
+        return 1;
+    }
+
+    const std::string rootName = root.filename().string();
+    if (rootName.empty()) {
+        std::cerr << "Cannot create an archive for a filesystem root." << std::endl;
+        return 1;
+    }
+    const fs::path archivePath = root.parent_path() / (rootName + ".huff");
+    std::ofstream archive(archivePath, std::ios::binary | std::ios::trunc);
+    if (!archive) {
+        std::cerr << "Failed to create directory archive: "
+                  << archivePath.string() << std::endl;
+        return 1;
+    }
+
+    archive.write(FOLDER_ARCHIVE_MAGIC.data(),
+                  static_cast<std::streamsize>(FOLDER_ARCHIVE_MAGIC.size()));
+    if (!archive ||
+        !writeUInt32(archive, FOLDER_ARCHIVE_VERSION) ||
+        !writeUInt32(archive, static_cast<uint32_t>(entries.size()))) {
+        std::cerr << "Failed to write directory archive header." << std::endl;
+        return 1;
+    }
+
+    for (const auto& entry : entries) {
+        const std::string storedPath = toUtf8String(entry.relativePath);
+        if (storedPath.empty() || storedPath.size() > MAX_PATH_LENGTH) {
+            std::cerr << "Archive path is empty or too long." << std::endl;
+            return 1;
+        }
+        archive.put(static_cast<char>(
+            entry.isDirectory ? ArchiveEntryType::Directory : ArchiveEntryType::File));
+        if (!writeUInt32(archive, static_cast<uint32_t>(storedPath.size()))) {
+            std::cerr << "Failed to write directory archive." << std::endl;
+            return 1;
+        }
+        archive.write(storedPath.data(),
+                      static_cast<std::streamsize>(storedPath.size()));
+        if (!archive) {
+            std::cerr << "Failed to write directory archive." << std::endl;
+            return 1;
+        }
+        if (!entry.isDirectory) {
+            std::string errorMessage;
+            if (!writeFolderFile(archive, root / entry.relativePath, errorMessage)) {
+                std::cerr << errorMessage << std::endl;
+                return 1;
+            }
+        }
+    }
+
+    archive.flush();
+    if (!archive) {
+        std::cerr << "Failed to finish directory archive." << std::endl;
+        return 1;
+    }
+    std::cout << "Directory compression completed." << std::endl;
+    std::cout << "Output: " << archivePath.string() << std::endl;
+    return 0;
+}
+
+int extractDirectoryArchive(const std::string& archiveFilePath)
+{
+    namespace fs = std::filesystem;
+    std::ifstream archive(archiveFilePath, std::ios::binary);
+    if (!archive) {
+        std::cerr << "Failed to open directory archive." << std::endl;
+        return 1;
+    }
+
+    std::array<char, FOLDER_ARCHIVE_MAGIC.size()> magic{};
+    archive.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+    uint32_t version = 0;
+    uint32_t entryCount = 0;
+    if (!archive ||
+        magic != FOLDER_ARCHIVE_MAGIC ||
+        !readUInt32(archive, version) ||
+        !readUInt32(archive, entryCount) ||
+        version != FOLDER_ARCHIVE_VERSION ||
+        entryCount > MAX_ARCHIVE_ENTRIES) {
+        std::cerr << "Invalid or unsupported directory archive." << std::endl;
+        return 1;
+    }
+
+    fs::path outputRoot = fs::path(archiveFilePath);
+    outputRoot.replace_extension();
+    if (outputRoot.filename().empty()) {
+        std::cerr << "Cannot determine an extraction folder name." << std::endl;
+        return 1;
+    }
+
+    std::error_code error;
+    if (!fs::create_directory(outputRoot, error)) {
+        if (error)
+            std::cerr << "Failed to create extraction folder: "
+                      << error.message() << std::endl;
+        else
+            std::cerr << "Extraction folder already exists: "
+                      << outputRoot.string() << std::endl;
+        return 1;
+    }
+    FolderExtractionCleanup cleanup{outputRoot};
+    std::set<std::string> seenPaths;
+
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        const int typeByte = archive.get();
+        uint32_t pathLength = 0;
+        if (typeByte == std::char_traits<char>::eof() ||
+            !readUInt32(archive, pathLength) ||
+            pathLength == 0 ||
+            pathLength > MAX_PATH_LENGTH) {
+            std::cerr << "Invalid directory archive entry." << std::endl;
+            return 1;
+        }
+
+        std::string storedPath(pathLength, '\0');
+        archive.read(&storedPath[0], static_cast<std::streamsize>(pathLength));
+        fs::path relativePath;
+        if (!archive ||
+            !isSafeArchivePath(storedPath, relativePath) ||
+            !seenPaths.insert(toUtf8String(relativePath)).second) {
+            std::cerr << "Invalid or duplicate path in directory archive." << std::endl;
+            return 1;
+        }
+
+        const fs::path outputPath = outputRoot / relativePath;
+        const auto type = static_cast<ArchiveEntryType>(
+            static_cast<unsigned char>(typeByte));
+        if (type == ArchiveEntryType::Directory) {
+            if (!fs::create_directories(outputPath, error) && error) {
+                std::cerr << "Failed to create extracted directory: "
+                          << error.message() << std::endl;
+                return 1;
+            }
+            if (!fs::is_directory(outputPath, error) || error) {
+                std::cerr << "Archive directory conflicts with another entry." << std::endl;
+                return 1;
+            }
+            continue;
+        }
+        if (type != ArchiveEntryType::File) {
+            std::cerr << "Invalid entry type in directory archive." << std::endl;
+            return 1;
+        }
+
+        uint64_t originalSize = 0;
+        uint16_t uniqueCount = 0;
+        if (!readUInt64(archive, originalSize) ||
+            !readUInt16(archive, uniqueCount) ||
+            uniqueCount > MAX) {
+            std::cerr << "Invalid file metadata in directory archive." << std::endl;
+            return 1;
+        }
+
+        fs::create_directories(outputPath.parent_path(), error);
+        if (error) {
+            std::cerr << "Failed to create extracted file directory: "
+                      << error.message() << std::endl;
+            return 1;
+        }
+        if (fs::exists(outputPath, error) || error) {
+            std::cerr << "Archive file conflicts with an existing entry." << std::endl;
+            return 1;
+        }
+        std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            std::cerr << "Failed to create extracted file: "
+                      << outputPath.string() << std::endl;
+            return 1;
+        }
+        if (!extractFolderFile(archive, output, originalSize, uniqueCount)) {
+            std::cerr << "Invalid or damaged file data in directory archive." << std::endl;
+            return 1;
+        }
+        output.close();
+        if (!output) {
+            std::cerr << "Failed to finish extracted file: "
+                      << outputPath.string() << std::endl;
+            return 1;
+        }
+    }
+
+    if (archive.peek() != std::char_traits<char>::eof() || archive.bad()) {
+        std::cerr << "Unexpected trailing data in directory archive." << std::endl;
+        return 1;
+    }
+
+    cleanup.keep = true;
+    std::cout << "Directory extraction completed." << std::endl;
+    std::cout << "Output: " << outputRoot.string() << std::endl;
+    return 0;
+}
+
+bool isFolderArchive(const std::string& archivePath)
+{
+    std::ifstream archive(archivePath, std::ios::binary);
+    std::array<char, FOLDER_ARCHIVE_MAGIC.size()> magic{};
+    archive.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+    return archive.gcount() == static_cast<std::streamsize>(magic.size()) &&
+           magic == FOLDER_ARCHIVE_MAGIC;
+}
+
+}
+
 
 
 int main(int argc, char* argv[])
@@ -918,20 +1639,7 @@ int main(int argc, char* argv[])
             std::cerr << errorMessage << std::endl;
             return 1;
         }
-
-        for (const auto& entry : *entries) {
-
-            if (entry.isDirectory) {
-                std::cout << "[DIR]  ";
-            }
-            else {
-                std::cout << "[FILE] ";
-            }
-
-            std::cout << entry.relativePath.string() << '\n';
-        }
-
-        return 0;
+        return compressDirectoryFromPath(filePath, *entries);
     }
         else if (operation == "extract") {
             return extractFileFromPath(filePath);

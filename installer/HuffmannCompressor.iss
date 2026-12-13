@@ -16,8 +16,8 @@ DefaultGroupName=Huffman Compressor
 
 PrivilegesRequired=lowest
 
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 
 OutputDir=..\Output
 OutputBaseFilename=HuffmanCompressorSetup
@@ -58,6 +58,16 @@ Root: HKA; Subkey: "Software\Classes\*\shell\HuffmanCompressor.Compress"; ValueT
 Root: HKA; Subkey: "Software\Classes\*\shell\HuffmanCompressor.Compress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\compressor.exe,0"
 
 Root: HKA; Subkey: "Software\Classes\*\shell\HuffmanCompressor.Compress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\compressor.exe"" compress ""%1"""
+
+; -----------------------------------------
+; COMPRESS: Right-click a folder
+; -----------------------------------------
+
+Root: HKA; Subkey: "Software\Classes\Directory\shell\HuffmanCompressor.Compress"; ValueType: string; ValueName: ""; ValueData: "Compress with Huffman Compressor"; Flags: uninsdeletekey
+
+Root: HKA; Subkey: "Software\Classes\Directory\shell\HuffmanCompressor.Compress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\compressor.exe,0"
+
+Root: HKA; Subkey: "Software\Classes\Directory\shell\HuffmanCompressor.Compress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\compressor.exe"" compress ""%1"""
 
 ; -----------------------------------------
 ; EXTRACT: Right-click .huff archives
